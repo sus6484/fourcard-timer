@@ -66,6 +66,13 @@ import {
   withDerivedEndsAt,
 } from './lib/sessionSync.js'
 import {
+  loadBranchPrizes,
+  publishBranchPrize,
+  resolveBranchPrize,
+  saveBranchPrizes,
+  subscribeBranchPrizes,
+} from './lib/branchPrizes.js'
+import {
   ensureAudioRunning,
   getAudioDebugState,
   playDoorong,
@@ -89,6 +96,11 @@ export default function App() {
   const [memoOpen, setMemoOpen] = useState(false)
   const [memoEditing, setMemoEditing] = useState(false)
   const [prizeOpen, setPrizeOpen] = useState(false)
+  const [prizeEditing, setPrizeEditing] = useState(false)
+  const [branchPrizes, setBranchPrizes] = useState(() => {
+    const branchId = loadCachedSession()?.branchId
+    return branchId ? loadBranchPrizes(branchId) : {}
+  })
   const [globalSyncStatus, setGlobalSyncStatus] = useState('idle')
   const [globalSyncError, setGlobalSyncError] = useState('')
   const [presetsLinkStatus, setPresetsLinkStatus] = useState('idle')
@@ -122,6 +134,15 @@ export default function App() {
   const memoSyncFlightRef = useRef(false)
   const memoSyncPendingRef = useRef(false)
   const publishMemoNowRef = useRef(() => {})
+  const prizeEditingRef = useRef(false)
+  const prizeDirtyRef = useRef(false)
+  const prizePublishTimerRef = useRef(null)
+  const prizeSyncFlightRef = useRef(false)
+  const prizeSyncPendingRef = useRef(false)
+  const pendingPrizeRef = useRef(null)
+  const branchPrizesRef = useRef(branchPrizes)
+  const flushPrizeSyncRef = useRef(() => {})
+  const revealedPrizeGameRef = useRef('')
   const lastTimerSyncKeyRef = useRef('')
   const activeBranchIdRef = useRef('')
   const gameSlotRef = useRef(gameSlot)
@@ -286,6 +307,10 @@ export default function App() {
   }, [authUid, presetsViewerBranchId])
 
   const activeGame = useMemo(() => getActiveGame(settings), [settings])
+  const activePrize = useMemo(
+    () => resolveBranchPrize(activeBranchId ? branchPrizes : null, activeGame?.id, activeGame?.prize),
+    [activeBranchId, branchPrizes, activeGame?.id, activeGame?.prize],
+  )
   const levels = activeGame?.levels ?? []
   const currentLevel = levels[levelIndex] ?? levels[0]
   const nextLevel = levels[levelIndex + 1] ?? null
@@ -583,15 +608,24 @@ export default function App() {
       if (typeof session.memoOpen === 'boolean') {
         memoOpenRef.current = session.memoOpen
         setMemoOpen(session.memoOpen)
-        if (session.memoOpen) setPrizeOpen(false)
-        else {
+        if (session.memoOpen) {
+          const gameId = settingsRef.current.activeGlobalGameId
+          if (gameId) revealedPrizeGameRef.current = gameId
+          setPrizeOpen(false)
+          setPrizeEditing(false)
+          prizeEditingRef.current = false
+        } else {
           memoEditingRef.current = false
           setMemoEditing(false)
         }
       } else if (legacyMemo) {
         memoOpenRef.current = true
         setMemoOpen(true)
+        const gameId = settingsRef.current.activeGlobalGameId
+        if (gameId) revealedPrizeGameRef.current = gameId
         setPrizeOpen(false)
+        setPrizeEditing(false)
+        prizeEditingRef.current = false
       }
 
       setSettings((current) => {
@@ -982,6 +1016,175 @@ export default function App() {
     else scheduleMemoSync()
   }
 
+  const revealSavedPrize = ({ force = false } = {}) => {
+    if (prizeEditingRef.current) return
+    if (!force && (memoOpenRef.current || memoEditingRef.current)) return
+    const game = getActiveGame(settingsRef.current)
+    const gameId = game?.id ?? ''
+    if (!gameId || revealedPrizeGameRef.current === gameId) return
+    const prizes = activeBranchIdRef.current ? branchPrizesRef.current : null
+    const text = resolveBranchPrize(prizes, gameId, game?.prize).trim()
+    if (!text) return
+    revealedPrizeGameRef.current = gameId
+    prizeEditingRef.current = false
+    setPrizeOpen(true)
+    setPrizeEditing(false)
+    setMemoOpen(false)
+    setMemoEditing(false)
+    memoOpenRef.current = false
+    memoEditingRef.current = false
+  }
+
+  const publishPrizeNow = () => {
+    if (!prizeDirtyRef.current) return
+    const job = pendingPrizeRef.current
+    if (!job?.branchId || !job.gameId || !job.uid) return
+    prizeSyncPendingRef.current = true
+    if (prizeSyncFlightRef.current) return
+
+    const send = () => {
+      const currentJob = pendingPrizeRef.current
+      if (
+        !prizeSyncPendingRef.current ||
+        !currentJob?.branchId ||
+        !currentJob.gameId ||
+        !currentJob.uid
+      ) {
+        prizeSyncFlightRef.current = false
+        prizeSyncPendingRef.current = false
+        return
+      }
+
+      prizeSyncPendingRef.current = false
+      prizeSyncFlightRef.current = true
+      const text = branchPrizesRef.current[currentJob.gameId] ?? currentJob.text ?? ''
+      const sent = {
+        branchId: currentJob.branchId,
+        gameId: currentJob.gameId,
+        uid: currentJob.uid,
+        text,
+      }
+
+      publishBranchPrize(sent.branchId, sent.gameId, sent.text, { uid: sent.uid })
+        .catch((error) => {
+          console.log('[prize] publish failed:', error)
+        })
+        .finally(() => {
+          if (prizeSyncPendingRef.current) {
+            send()
+            return
+          }
+          prizeSyncFlightRef.current = false
+          const still = pendingPrizeRef.current
+          const latest = still ? (branchPrizesRef.current[still.gameId] ?? '') : ''
+          if (
+            still &&
+            still.branchId === sent.branchId &&
+            still.gameId === sent.gameId &&
+            still.uid === sent.uid &&
+            latest === sent.text
+          ) {
+            prizeDirtyRef.current = false
+          }
+        })
+    }
+
+    send()
+  }
+
+  const flushPrizeSync = () => {
+    if (prizePublishTimerRef.current) {
+      clearTimeout(prizePublishTimerRef.current)
+      prizePublishTimerRef.current = null
+    }
+    publishPrizeNow()
+  }
+  flushPrizeSyncRef.current = flushPrizeSync
+
+  const schedulePrizeSync = () => {
+    if (!activeBranchIdRef.current || !authUidRef.current) return
+    if (prizePublishTimerRef.current) clearTimeout(prizePublishTimerRef.current)
+    prizePublishTimerRef.current = setTimeout(() => {
+      prizePublishTimerRef.current = null
+      publishPrizeNow()
+    }, 400)
+  }
+
+  const persistPrize = (value) => {
+    const branchId = activeBranchIdRef.current
+    const gameId = settingsRef.current.activeGlobalGameId
+    if (!branchId || !gameId) return
+    const text = typeof value === 'string' ? value : ''
+    const next = { ...branchPrizesRef.current, [gameId]: text }
+    branchPrizesRef.current = next
+    saveBranchPrizes(branchId, next)
+    setBranchPrizes(next)
+    pendingPrizeRef.current = { branchId, gameId, text, uid: authUidRef.current }
+    prizeDirtyRef.current = true
+    schedulePrizeSync()
+  }
+
+  useEffect(() => {
+    branchPrizesRef.current = branchPrizes
+  }, [branchPrizes])
+
+  useEffect(() => {
+    if (!activeBranchId) {
+      branchPrizesRef.current = {}
+      setBranchPrizes({})
+      return undefined
+    }
+
+    const local = loadBranchPrizes(activeBranchId)
+    branchPrizesRef.current = local
+    setBranchPrizes(local)
+    revealSavedPrize()
+
+    let active = true
+    const unsubscribe = subscribeBranchPrizes(
+      activeBranchId,
+      (remote) => {
+        if (!active || activeBranchIdRef.current !== activeBranchId) return
+        if (remote == null) {
+          revealSavedPrize()
+          return
+        }
+
+        const current = branchPrizesRef.current
+        const pending = pendingPrizeRef.current
+        const dirty = prizeDirtyRef.current && pending?.branchId === activeBranchId
+        const next = { ...current, ...remote }
+        if (dirty && pending.gameId) {
+          next[pending.gameId] = Object.prototype.hasOwnProperty.call(current, pending.gameId)
+            ? current[pending.gameId]
+            : (pending.text ?? '')
+        }
+        branchPrizesRef.current = next
+        saveBranchPrizes(activeBranchId, next)
+        setBranchPrizes(next)
+        revealSavedPrize()
+      },
+      (error) => {
+        console.log('[prize] subscribe failed:', error)
+      },
+    )
+
+    return () => {
+      active = false
+      flushPrizeSyncRef.current()
+      unsubscribe()
+    }
+  }, [activeBranchId])
+
+  useEffect(() => {
+    prizeEditingRef.current = false
+    setPrizeEditing(false)
+    revealSavedPrize({ force: true })
+    return () => {
+      flushPrizeSyncRef.current()
+    }
+  }, [activeGame?.id])
+
   useEffect(() => {
     memoOpenRef.current = memoOpen
   }, [memoOpen])
@@ -1047,11 +1250,17 @@ export default function App() {
   }
 
   const selectGlobal = (gameId) => {
+    flushPrizeSync()
+    const game = settings.globalGames.find((item) => item.id === gameId)
+    const sameGame = gameId === settings.activeGlobalGameId
     persistSettings(selectGlobalGame(settings, gameId))
     setGlobalMenuOpen(false)
     setGameSlotMenuOpen(false)
+    if (sameGame && !prizeEditingRef.current) {
+      revealedPrizeGameRef.current = ''
+      revealSavedPrize({ force: true })
+    }
     if (activeBranchId) {
-      const game = settings.globalGames.find((item) => item.id === gameId)
       const seconds = levelSeconds(game?.levels?.[0])
       publishTimerState({
         activeGameId: gameId,
@@ -1469,13 +1678,26 @@ export default function App() {
                   aria-expanded={prizeOpen}
                   onClick={() => {
                     const next = !prizeOpen
-                    setPrizeOpen(next)
-                    if (!next) return
+                    if (!next) {
+                      const gameId = settingsRef.current.activeGlobalGameId
+                      if (gameId) revealedPrizeGameRef.current = gameId
+                      setPrizeOpen(false)
+                      setPrizeEditing(false)
+                      prizeEditingRef.current = false
+                      flushPrizeSync()
+                      return
+                    }
+                    setPrizeOpen(true)
                     setMemoOpen(false)
                     setMemoEditing(false)
                     memoOpenRef.current = false
                     memoEditingRef.current = false
                     flushMemoSync()
+                    const gameId = settingsRef.current.activeGlobalGameId
+                    if (activePrize.trim() && gameId) revealedPrizeGameRef.current = gameId
+                    const startEditing = Boolean(activeBranchId) && !activePrize.trim()
+                    setPrizeEditing(startEditing)
+                    prizeEditingRef.current = startEditing
                   }}
                 >
                   {prizeOpen ? '닫기' : '상금'}
@@ -1487,6 +1709,9 @@ export default function App() {
                   onClick={() => {
                     const next = !memoOpen
                     setPrizeOpen(false)
+                    setPrizeEditing(false)
+                    prizeEditingRef.current = false
+                    flushPrizeSync()
                     setMemoOpen(next)
                     memoOpenRef.current = next
                     if (!next) {
@@ -1498,11 +1723,19 @@ export default function App() {
                 >
                   {memoOpen ? '닫기' : '메모'}
                 </button>
-                {memoEditing ? (
+                {memoEditing || prizeEditing ? (
                   <button
                     type="button"
                     className="memo-panel__action-btn memo-panel__action-btn--primary"
                     onClick={() => {
+                      if (prizeEditing) {
+                        const gameId = settingsRef.current.activeGlobalGameId
+                        if (gameId) revealedPrizeGameRef.current = gameId
+                        setPrizeEditing(false)
+                        prizeEditingRef.current = false
+                        flushPrizeSync()
+                        return
+                      }
                       setMemoEditing(false)
                       memoEditingRef.current = false
                       flushMemoSync()
@@ -1515,7 +1748,15 @@ export default function App() {
                     type="button"
                     className="memo-panel__action-btn"
                     onClick={() => {
+                      if (prizeOpen && activeBranchId) {
+                        setPrizeEditing(true)
+                        prizeEditingRef.current = true
+                        return
+                      }
                       setPrizeOpen(false)
+                      setPrizeEditing(false)
+                      prizeEditingRef.current = false
+                      flushPrizeSync()
                       setMemoOpen(true)
                       setMemoEditing(true)
                       memoOpenRef.current = true
@@ -1529,9 +1770,12 @@ export default function App() {
               </div>
               <PrizePanel
                 open={prizeOpen}
-                prize={activeGame?.prize}
+                prize={activePrize}
+                editing={prizeEditing}
+                canEdit={Boolean(activeBranchId)}
                 fontSize={settings.memoFontSize}
                 color={settings.memoColor}
+                onChange={persistPrize}
               />
               <MemoPanel
                 open={memoOpen}

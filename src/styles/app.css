@@ -1048,14 +1048,6 @@ select {
   flex: 1;
 }
 
-.admin-field--prize textarea {
-  min-height: 120px;
-  resize: vertical;
-  font-family: inherit;
-  line-height: 1.5;
-  white-space: pre-wrap;
-}
-
 .admin-field input,
 .admin-field textarea,
 .admin-field select,
